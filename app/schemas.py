@@ -7,7 +7,8 @@ from pydantic import BaseModel, Field
 class ExhibitCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100, description="展品名称")
     lux_minute_limit: float = Field(
-        ..., gt=0, description="累计光照上限，单位 lux·分钟", examples=[100]
+        ..., gt=0, allow_inf_nan=False,
+        description="累计光照上限，单位 lux·分钟", examples=[100],
     )
     code: str | None = Field(None, max_length=40, description="展品编号（可选，唯一）")
     category: str = Field("paper", max_length=40, description="材质类别，纸本为 paper")
@@ -28,7 +29,8 @@ class ExhibitCreate(BaseModel):
 
 class OrderCreate(BaseModel):
     exhibit_id: int = Field(..., description="展品 ID")
-    planned_lux: float = Field(..., ge=0, description="计划照度 lux", examples=[10])
+    planned_lux: float = Field(..., ge=0, allow_inf_nan=False,
+                               description="计划照度 lux", examples=[10])
     minutes: int = Field(..., ge=1, le=100000, description="计划亮灯分钟数", examples=[5])
     case_code: str | None = Field(None, max_length=40, description="定时展柜编号（可选）")
     note: str | None = Field(None, max_length=200, description="备注")
@@ -61,7 +63,8 @@ class LightRequest(BaseModel):
 
 class ReadingItem(BaseModel):
     minute_seq: int = Field(..., ge=1, description="分钟序号，从 1 开始", examples=[1])
-    lux: float = Field(..., ge=0, description="该分钟实测照度 lux（同分钟多条取最高）", examples=[40])
+    lux: float = Field(..., ge=0, allow_inf_nan=False,
+                       description="该分钟实测照度 lux（同分钟多条取最高）", examples=[40])
 
 
 class ReportCreate(BaseModel):

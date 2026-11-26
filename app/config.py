@@ -15,8 +15,8 @@ def _default_db_path() -> str:
 DATABASE_PATH: str = _default_db_path()
 DB_BUSY_TIMEOUT_MS: int = int(os.environ.get("LEDGER_BUSY_TIMEOUT_MS", "30000"))
 
-# 金额（lux·分钟）比较容差与输出小数位
-EPS: float = 1e-9
+# 用量字段的输出小数位（仅显示层舍入；额度判定一律用精确有理数，见 ledger.exact，
+# 不再使用任何浮点容差）
 ROUND_DIGITS: int = 6
 
 

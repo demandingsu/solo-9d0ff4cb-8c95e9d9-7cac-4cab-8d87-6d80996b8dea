@@ -7,9 +7,13 @@
 """
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__, db, ledger
@@ -55,6 +59,30 @@ app.include_router(demo_router)
 @app.exception_handler(LedgerError)
 async def ledger_error_handler(_request: Request, exc: LedgerError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"error": exc.to_detail()})
+
+
+def _json_safe(value: Any) -> Any:
+    """把校验错误详情里的非有限浮点（inf/nan）替换为字符串。
+
+    客户端可提交非标准 JSON 的 ``Infinity``/``NaN``；Pydantic 拒绝后，
+    默认错误响应会把该值原样塞回 detail，而标准 JSON 无法序列化它，
+    会把一个本应 422 的请求变成 500。这里统一兜底。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(
+    _request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    detail = _json_safe(jsonable_encoder(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 @app.get("/", tags=["默认"], summary="服务信息")

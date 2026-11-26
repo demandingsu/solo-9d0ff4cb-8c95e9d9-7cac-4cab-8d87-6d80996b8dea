@@ -7,22 +7,52 @@ FastAPI 提供接口，SQLite 记账。每件展品有累计光照上限（lux·
 
 ---
 
+## 0. 本次修复：额度判定精确核算（签单 / 补报 / 台账）
+
+**问题**：额度判定复用了输出层的 6 位小数舍入值——`_totals()` 汇总时先 `round(·, 6)`
+再比较，分钟实耗又经 SQLite 浮点 `SUM` 累加，比较还带 1e-9 容差。
+额度 1 lux·min 时，首单 0.9999996 被舍入成 1.0，再申领 0.0000004（恰好满额）
+被误判超额拒签；补报核额同样会因舍入**错撤**（账面未超却撤单）或
+**漏撤**（账面已超却不撤）待开灯单。
+
+**修复内容**（库表结构不变，旧库可直接续用）：
+
+1. `ledger.exact()`：每个 SQLite REAL 按其 `repr` 最短往返十进制表示
+   `Fraction(Decimal(repr(x)))` 转成精确有理数；签单核额、补报撤单、台账
+   `over_limit` 全部改用精确合计与比较，删除 1e-9 容差（`config.EPS` 已移除）。
+2. 签单：加上本单预留**恰好满额照常签发**；确实超额才 409 拒签，
+   且拒签发生在写库之前，不占任何额度。
+3. 补报：每分钟最高实测替换该分钟预留；实测入账后按精确合计判定，
+   **确实超额才**从最新签发的待开灯单开始撤，回到上限内或无单可撤即停；
+   实测与撤单仍在同一个 `BEGIN IMMEDIATE` 事务入账。
+4. 输出：用量字段仍按 6 位小数精度返回（`r6` 仅显示层舍入）；
+   回执与台账的 `over_limit` 一律按精确合计标明。
+5. 内存：核额只保留逐单汇总（每单一个精确累加器 + 已报分钟计数），
+   分钟级读数游标流式累计，额外内存不随每单已报分钟数增长
+   （实测已报 1k→20k 分钟，签单核额峰值内存 5.3KB→5.5KB）。
+6. 健壮性：非有限浮点（inf/nan）在 API 层与服务层一律 422；
+   并修复 FastAPI 默认 422 响应携带 inf 输入时自身序列化崩溃（500）的问题。
+
+实测结果见第 6 节，余项见第 8 节。
+
+---
+
 ## 1. 已完成的功能（对照需求）
 
 | 需求 | 实现 |
 | --- | --- |
 | FastAPI 接口 + SQLite 记账 | `app/main.py` 全部接口；标准库 `sqlite3`，库文件落在 `/data/ledger.db`（Compose 命名卷） |
 | 每件展品累计光照上限（lux·min） | `exhibits.lux_minute_limit`，建档时校验 > 0 |
-| 额度够才签单并预留 | `POST /api/orders` 在 `BEGIN IMMEDIATE` 事务内核对 `实耗+预留+本单计划量 ≤ 上限`，不足返回 `409 QUOTA_EXCEEDED` 及额度明细；够则单据 `signed`，预留 `planned_lux × minutes` |
+| 额度够才签单并预留 | `POST /api/orders` 在 `BEGIN IMMEDIATE` 事务内按**精确合计**核对 `实耗+预留+本单计划量 ≤ 上限`（恰好满额照常签发），不足返回 `409 QUOTA_EXCEEDED` 及额度明细且不占额度；够则单据 `signed`，预留 `planned_lux × minutes` |
 | 凭单开灯，有效且从未开过才放行 | `POST /api/orders/{id}/light` 校验单号、`voucher_code`、展柜号与状态；`lit` 重复开灯 → `409 ORDER_ALREADY_LIT`，`revoked` → `409 ORDER_REVOKED`，凭证错 → `403` |
 | 按单号 + 分钟序号分批补报 | `POST /api/reports`，body 含 `order_id` 与 `readings:[{minute_seq,lux}]`，可任意分批；原始上报逐笔落 `reading_observations`，批次落 `report_batches` |
 | 每分钟取最高实测值 | `minute_readings` 以 `(order_id, minute_seq)` 为主键，upsert 用 `MAX(old, new)`；同批重复分钟先在批内取 max |
 | 未报分钟仍按计划照度占用 | `lit` 单预留 = `planned_lux × (minutes − 已报分钟数)` |
 | 补报照实入账 | 已报分钟实耗 = 各分钟历史最高值之和；实测低于计划会释放差额，高于计划会推高总占用 |
-| 超额则从最近签发的未开灯单依次撤销 | 同一事务内按 `orders.id DESC`（即签发顺序倒序）只挑 `status='signed'` 的单逐张撤销并记录原因/关联批次，直到 `实耗+预留 ≤ 上限` 或无单可撤 |
+| 超额则从最近签发的未开灯单依次撤销 | 同一事务内按**精确合计**判定确实超限后，按 `orders.id DESC`（即签发顺序倒序）只挑 `status='signed'` 的单逐张撤销并记录原因/关联批次，直到 `实耗+预留 ≤ 上限` 或无单可撤 |
 | 补报和撤单一起生效 | 批次写入、max 合并、循环撤单全部在**同一个 `BEGIN IMMEDIATE` 事务**，任何异常整体回滚 |
 | 开灯在先保留该单，撤单在先拒绝开灯 | 开灯与撤单均为 SQLite 写事务，数据库级全局串行；开灯用 `UPDATE ... WHERE status='signed'` 条件更新。先提交者决定结果，只有两种合法终态（详见第 5 节） |
-| 查询返回实耗、预留、各单状态 | `GET /api/exhibits/{id}/ledger` 返回 `actual_consumption_lux_min`、`reserved_lux_min`、`total_occupied_lux_min`、`remaining_quota_lux_min`、`over_limit` 及每张单的状态/读数/占用；另有 `GET /api/orders/{id}`、`GET /api/exhibits` |
+| 查询返回实耗、预留、各单状态 | `GET /api/exhibits/{id}/ledger` 返回 `actual_consumption_lux_min`、`reserved_lux_min`、`total_occupied_lux_min`、`remaining_quota_lux_min`、`over_limit`（按精确合计判定）及每张单的状态/读数/占用；另有 `GET /api/orders/{id}`、`GET /api/exhibits` |
 | Docker Compose 启动 | `docker-compose.yml` + `Dockerfile`（python:3.11-slim、非 root、healthcheck、命名卷持久化） |
 | 从 `/docs` 试跑两个验收场景 | 内置两个一键演示接口（GET/POST 均可）：`/api/demo/late-report`、`/api/demo/race?rounds=20`，Swagger UI 上直接 Execute |
 
@@ -36,6 +66,15 @@ revoked ：实耗 0、预留 0（仅未开灯单可被撤，故不会有已发�
 
 总占用 = 实耗 + 预留
 ```
+
+### 精确核算口径
+
+所有额度判定（签单核额、补报撤单、`over_limit`）都在有理数域完成：
+每个 SQLite REAL 按其最短往返十进制表示转成 `Fraction(Decimal(repr(x)))`
+后加减乘与比较，全程无浮点舍入、无容差。例如额度 1 时
+`0.9999996 + 0.0000004 = 1` 判定为恰好满额（放行），
+`0.99999965 + 0.0000004 = 1.00000005` 判定为超额（触发撤单）。
+用量字段输出仍统一按 6 位小数精度返回，舍入只发生在显示层。
 
 无单可撤时允许 `over_limit=true`：灯已经开过、实测已经发生，不能通过删单抹掉实耗，
 系统如实保留超额账面（这是需求明确给出的终止条件之一）。
@@ -56,6 +95,7 @@ revoked ：实耗 0、预留 0（仅未开灯单可被撤，故不会有已发�
 │   └── config.py      # LEDGER_DB 等环境变量配置
 ├── tests/
 │   ├── test_api_flow.py       # 11 个顺序业务/校验/演示接口用例
+│   ├── test_precision.py      # 9 个精确核算回归：恰好满额/浮点陷阱/错撤漏撤/内存
 │   └── test_concurrency.py    # 服务层 25 轮 + 真实 uvicorn/HTTP 8 轮并发
 ├── scripts/
 │   └── demo_http.py           # 纯标准库黑盒验收脚本（可对 Compose 端口直接跑）
@@ -170,72 +210,93 @@ python3 scripts/demo_http.py http://localhost:8000
 
 ---
 
-## 6. 实测结果（交付前在本工作区真实执行）
+## 6. 实测结果（本次修复后在本工作区真实执行）
 
 本沙箱有 Python 3.11、可访问 PyPI，但**没有 Docker / Docker daemon**，
 因此镜像构建与 `docker compose up` 未能在本机执行；改用 venv 安装
 `fastapi==0.165.0`、`uvicorn==0.54.0` 后做了等价的真实进程验证。
-Dockerfile / Compose 仅使用标准 python:3.11-slim + 已验证版本的依赖。
+Dockerfile / Compose 未改动，仍为标准 python:3.11-slim + 已验证版本的依赖。
 
 ### 6.1 自动化测试
 
 命令：`python -m pytest tests -q`
 
 ```
-13 passed, 1 warning in 5.26s
+22 passed, 1 warning in 10.40s
 ```
 
 覆盖：额度签单/拒绝、凭证与单次开灯、补报前置状态、分钟越界、
 max 合并、未报分钟预留、迟报只撤最新单、连环撤多张、已开灯单保护与无单可撤时超额、
-两个 /docs 演示接口、服务层 25 轮真线程竞赛、真实 uvicorn + httpx 的 8 轮 HTTP 竞赛。
+两个 /docs 演示接口、服务层 25 轮真线程竞赛、真实 uvicorn + httpx 的 8 轮 HTTP 竞赛，
+以及本次新增的 9 个精确核算回归：
+
+- 额度 1 时 `0.9999996` 再 `0.0000004` **恰好满额两单均签发**，再领 `0.0000001` 拒签；
+- 浮点陷阱 `0.1×3` 精确等于上限 `0.3` 照常签发；
+- 超额申领 409 且不落库占额；
+- 补报后精确合计恰等于上限（`0.9999998+0.0000001=0.9999999`）**不撤单**；
+- 补报后精确合计超限 5e-8（`1.00000005>1`）**必撤**最新待开灯单；
+- 撤单后恰好回到上限立即停撤、`over_limit=false`；
+- 已报分钟按最高实测替换预留（含同分钟报低不替换）；
+- 非有限浮点（inf/nan）在 API 与服务层均 422；
+- 核额内存：已报分钟 1k→20k，签单核额峰值 `5336B→5496B`（增长 160B，基本持平）。
 
 并发测试的实际观察输出：
 
 ```
 [service-race] winners observed: {'light_first', 'report_first'}
 [http-race] 8 rounds, winners={'light_first', 'report_first'}
-2 passed
 ```
 
-### 6.2 黑盒脚本对真实 uvicorn 进程
+### 6.2 精确场景 HTTP 验收（真实 uvicorn 进程）
+
+对运行中的服务逐项请求（上限/签单/补报全部走 `/api/*`）：
+
+```
+=== 1. 恰好满额签单（题目场景）===
+  ✅ 0.9999996 签发            ✅ 0.0000004 恰好满额签发
+  ✅ 再领 0.0000001 拒签 QUOTA_EXCEEDED（available=0.0）
+  ✅ 台账 occupied=1.0 over=False 仅 2 单（拒签不占额度）
+=== 2. 浮点陷阱 0.1×3 == 0.3 ===
+  ✅ 0.1×3 恰好满额签发        ✅ 再领 0.1 拒签
+=== 3. 补报：恰好到上限不撤单 ===
+  ✅ 0.9999998+0.0000001==上限，revoked_orders=[]，over_limit=False
+=== 4. 补报：精确超限 5e-8 必撤单，实测与撤单一并入账 ===
+  ✅ 撤最新待开灯单            ✅ 回执 over_limit=False
+  ✅ 台账 S 已撤、实测已入账    ✅ 被撤单再开灯 409 ORDER_REVOKED
+```
+
+### 6.3 内置 /docs 演示接口（对真实服务执行）
+
+`GET /api/demo/late-report`：`all_checks_passed=true`
+（B 被撤、A 保留、C 保持 lit、实耗 40 / 预留 60 / 总占用回到 100）。
+
+`GET /api/demo/race?rounds=30`：
+
+```
+light_first_wins = 21   report_first_wins = 9
+all_concurrent_rounds_ok = True   invariant_violation_count = 0
+both_deterministic_checks_passed = True
+先撤后开：ORDER_REVOKED ｜ 先开后撤：total=110.0 over=True（无单可撤，B 保留）
+```
+
+### 6.4 黑盒脚本对真实 uvicorn 进程
 
 命令：`python3 scripts/demo_http.py http://127.0.0.1:8000`（系统 Python，无第三方依赖）
 
 ```
-=== A. 迟报撤单完整流程 ===
-  ✅ C 凭单开灯成功 status=200
-  ✅ C 迟报 m1=40lux 成功 batch=#1
-  ✅ 同一事务撤销最新未开灯单 B: revoked=[2]
-  ✅ 实耗=40.0（期望40）
-  ✅ 预留=60.0（期望60）
-  ✅ 总占用=100.0 超额=False
-  ✅ 被撤的 B 再开灯被拒 status=409 code=ORDER_REVOKED
-
+=== A. 迟报撤单完整流程 ===（7 项断言全过：开灯→迟报→撤 B→账面 40/60/100→被撤单开灯 409）
 === B. 真实 HTTP 并发（12 轮）===
-  汇总：开灯先提交 6 轮，撤单先提交 6 轮；全部 12 轮不变量成立 ✅
+  汇总：开灯先提交 7 轮，撤单先提交 5 轮；全部 12 轮不变量成立 ✅
 ```
 
-### 6.3 内置 /docs 竞赛接口（30 轮）
+### 6.5 旧库续用与持久化
 
-```
-light_first_wins = 26   report_first_wins = 4
-all_concurrent_rounds_ok = True
-invariant_violation_count = 0
-deterministic both passed = True
-先撤后开：ORDER_REVOKED
-先开后撤：total=110.0 over=True（撤 A 后仍超，无单可撤，B 保留）
-```
-
-### 6.4 跨进程与持久化
-
-- 两个独立 uvicorn 进程共享同一 SQLite 文件，补报打 8000、开灯打 8001，
-  10 轮 Barrier 竞赛全部满足不变量（该环境调度下 10 轮均为补报先拿锁，
-  未出现开灯先提交，但无任何异常交错；同进程 HTTP 竞赛已稳定观察到两种赢家）。
-- 写入后杀掉并以同一个 `/tmp/e2e.db` 重启服务，
-  `GET /api/exhibits/1/ledger` 仍为 `actual=40 reserved=60 occupied=100`，
-  三张单状态分别为 lit / revoked / signed —— 记账持久化通过。
-- `GET /docs` 与 `/openapi.json` 均 200；`docker-compose.yml` 通过 YAML 解析，
-  服务名、端口、命名卷与 healthcheck 配置完整。
+- 用**修复前的代码**建库并复现拒签（额度 1、已签 0.9999996），
+  再用修复后的代码直接打开同一个 SQLite 文件：补签 `0.0000004` 成功，
+  台账 `occupied=1.0 over=False` —— 旧库无需迁移直接续用。
+- 杀掉 uvicorn 并以同一个库文件重启，`GET /api/exhibits/{id}/ledger`
+  仍为 `occupied=1.0 over=False orders=2` —— 记账持久化通过。
+- `GET /docs` 与 `/health` 均 200。
 
 ---
 
@@ -263,7 +324,9 @@ pytest tests -q
    不会随墙钟自动产生读数，所有实测值依赖补报。
 5. **无分页/删除接口**：演示数据（名称含“演示/DEMO/并发”前缀）会持续累积，
    可直接清掉命名卷或 SQLite 文件重置；列表接口未分页。
-6. **精度**：lux 支持小数，内部用 REAL 存储、输出统一 round 到 6 位小数并以 1e-9
-   容差比较，避免浮点边界误判；若需严格十进制可改为整数毫 lux 或 NUMERIC。
+6. **精度**：额度判定已改为精确有理数核算（每个 REAL 按最短往返十进制表示
+   精确求值，见第 0 节），不再使用浮点容差；用量字段输出仍按 6 位小数精度返回，
+   因此小于 1e-6 的零头在**显示**上会四舍五入（如 0.0000004 显示为 0.0），
+   但签单/撤单/`over_limit` 判定不受影响。非有限浮点（inf/nan）一律 422。
 7. 撤单只释放“未开灯 signed 单”的预留；已开灯单即使最终超额也保留并如实记账，
    这是题目“直到回到上限内或无单可撤”的预期行为，而非缺陷。

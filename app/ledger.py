@@ -4,20 +4,40 @@
 -----------------------------
 * ``signed``  已签单未开灯：``预留 = 计划照度 × 分钟数``，实耗 0；
 * ``lit``     已开灯：
-    - 已补报的分钟：实耗 = 每分钟历史最高实测值之和；
+    - 已补报的分钟：实耗 = 每分钟历史最高实测值之和（补报的最高实测替换该分钟预留）；
     - 未补报的分钟：仍按计划照度预留；
 * ``revoked`` 已撤销：实耗 / 预留均为 0。
 
-总占用 = 实耗 + 预留。签单时要求 ``总占用 + 本单计划量 <= 上限``；
-补报提交后若超限，在同一个 ``BEGIN IMMEDIATE`` 事务内，从最近签发的
+总占用 = 实耗 + 预留。签单时要求 ``总占用 + 本单计划量 <= 上限``
+（加上本单预留恰好满额时照常签发，超额则拒签且不占额度）；
+补报提交后若确实超限，在同一个 ``BEGIN IMMEDIATE`` 事务内，从最近签发的
 ``signed`` 单开始（按 id 倒序）逐单撤销，直到回到上限内或没有可撤单。
+
+精确核算
+--------
+所有额度判定（签单核额、补报撤单、台账 ``over_limit``）都在有理数域进行：
+SQLite REAL 读出后按 ``repr`` 的最短往返十进制表示转成 :func:`exact`
+（``Fraction(Decimal(repr(x)))``），加、减、乘与比较全程精确，
+既不引入二进制浮点舍入，也不与输出层的 6 位小数舍入耦合。
+因此“0.9999996 + 0.0000004 = 1 恰好满额”这类边界不会再被误判。
+库表结构不变（仍是 REAL 列），旧库可直接续用。
+用量字段在输出时仍统一按 6 位小数精度返回（:func:`r6`），
+``over_limit`` 等判定字段一律按精确合计给出。
+
+内存
+----
+签单 / 补报核额只保留“逐单汇总”（每单一个精确实耗累加器 + 已报分钟计数），
+分钟级读数以游标逐行流式累计，额外内存不随每单已报分钟数增长。
 """
 from __future__ import annotations
 
+import math
 import secrets
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Iterable
 
 from . import config, db
@@ -29,15 +49,43 @@ STATUS_LABELS = {
     "revoked": "已撤销",
 }
 
+ZERO = Fraction(0)
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def r6(value: float | int | None) -> float:
+def exact(value: float | int | Fraction | None) -> Fraction:
+    """把一个 SQLite REAL（或 int）按最短往返十进制表示转成精确有理数。
+
+    ``repr(float)`` 是能往返回同一 REAL 值的最短十进制串；``Decimal`` 精确
+    解析该串，``Fraction`` 再精确持有它。后续合计与比较全部在有理数域完成，
+    不受二进制浮点舍入影响。``None`` 按 0 处理。
+    """
+    if value is None:
+        return ZERO
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(Decimal(repr(float(value))))
+
+
+def r6(value: Fraction | float | int | None) -> float:
+    """用量字段输出：统一舍入到 6 位小数（仅显示层舍入，不参与任何额度判定）。"""
     if value is None:
         return 0.0
     return round(float(value) + 0.0, config.ROUND_DIGITS)
+
+
+def _finite_float(value: Any, code: str, message: str) -> float:
+    """把输入校验并转成有限浮点数；非数 / 非有限一律 422。"""
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        raise LedgerError(code, message, status_code=422) from None
+    if not math.isfinite(result):
+        raise LedgerError(code, message, status_code=422)
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -51,13 +99,20 @@ def create_exhibit(
     category: str = "paper",
 ) -> dict[str, Any]:
     db.init_db()
+    limit = _finite_float(
+        lux_minute_limit, "LIMIT_INVALID", "累计光照上限必须是有限的正数"
+    )
+    if limit <= 0:
+        raise LedgerError(
+            "LIMIT_INVALID", "累计光照上限必须是有限的正数", status_code=422
+        )
     ts = now_iso()
     with db.immediate_transaction() as conn:
         try:
             cur = conn.execute(
                 """INSERT INTO exhibits(code, name, category, lux_minute_limit, created_at)
                    VALUES (?, ?, ?, ?, ?)""",
-                (code, name, category, float(lux_minute_limit), ts),
+                (code, name, category, limit, ts),
             )
         except sqlite3.IntegrityError as exc:
             raise LedgerError(
@@ -105,48 +160,80 @@ def _get_exhibit_row(conn: sqlite3.Connection, exhibit_id: int) -> sqlite3.Row:
 
 
 # --------------------------------------------------------------------------- #
-# 占用计算
+# 占用计算（精确核算）
 # --------------------------------------------------------------------------- #
-_AGGREGATE_SQL = """
-SELECT o.*,
-       COALESCE((SELECT SUM(m.max_lux)
-                   FROM minute_readings m
-                  WHERE m.order_id = o.id), 0.0) AS actual_sum,
-       (SELECT COUNT(*)
-          FROM minute_readings m
-         WHERE m.order_id = o.id)               AS reported_count
+_ORDERS_SQL = """
+SELECT o.*
   FROM orders o
  WHERE o.exhibit_id = ?
  ORDER BY o.id DESC
 """
 
+# 分钟级读数逐行流式读取：核额只累积“逐单汇总”，内存不随每单已报分钟数增长
+_READINGS_STREAM_SQL = """
+SELECT m.order_id, m.max_lux
+  FROM minute_readings m
+  JOIN orders o ON o.id = m.order_id
+ WHERE o.exhibit_id = ?
+ ORDER BY m.order_id, m.minute_seq
+"""
 
-def _order_amounts(row: sqlite3.Row | dict[str, Any]) -> tuple[float, float]:
-    """返回某张单的 (实耗, 预留)。"""
+
+def _reading_totals(
+    conn: sqlite3.Connection, exhibit_id: int
+) -> dict[int, list[Any]]:
+    """逐单汇总已补报分钟：``{order_id: [精确实耗 Fraction, 已报分钟数]}``。
+
+    游标逐行流式累计，不把分钟级明细展开到内存：
+    额外内存只随单据数增长，不随每单已报分钟数增长。
+    """
+    totals: dict[int, list[Any]] = {}
+    cursor = conn.execute(_READINGS_STREAM_SQL, (exhibit_id,))
+    for order_id, max_lux in cursor:
+        slot = totals.get(order_id)
+        if slot is None:
+            slot = [ZERO, 0]
+            totals[order_id] = slot
+        slot[0] += exact(max_lux)
+        slot[1] += 1
+    return totals
+
+
+def _order_amounts(
+    row: sqlite3.Row | dict[str, Any],
+    reading_slot: list[Any] | None,
+) -> tuple[Fraction, Fraction]:
+    """返回某张单的 (精确实耗, 精确预留)。"""
     status = row["status"]
-    planned_total = float(row["planned_lux"]) * int(row["minutes"])
     if status == "revoked":
-        return 0.0, 0.0
+        return ZERO, ZERO
+    planned = exact(row["planned_lux"])
+    minutes = int(row["minutes"])
     if status == "signed":
-        return 0.0, planned_total
-    # lit
-    keys = row.keys()
-    actual = float(row["actual_sum"]) if "actual_sum" in keys and row["actual_sum"] is not None else 0.0
-    reported_count = int(row["reported_count"]) if "reported_count" in keys and row["reported_count"] is not None else 0
-    unreported = max(0, int(row["minutes"]) - reported_count)
-    reserved = float(row["planned_lux"]) * unreported
-    return actual, reserved
+        return ZERO, planned * minutes
+    # lit：已报分钟按历史最高实测计实耗，未报分钟仍按计划照度预留
+    actual = reading_slot[0] if reading_slot else ZERO
+    reported = reading_slot[1] if reading_slot else 0
+    unreported = max(0, minutes - reported)
+    return actual, planned * unreported
 
 
-def _totals(conn: sqlite3.Connection, exhibit_id: int) -> tuple[float, float, list[sqlite3.Row]]:
-    rows = conn.execute(_AGGREGATE_SQL, (exhibit_id,)).fetchall()
-    actual = 0.0
-    reserved = 0.0
+def _totals(
+    conn: sqlite3.Connection, exhibit_id: int
+) -> tuple[Fraction, Fraction, list[sqlite3.Row], dict[int, list[Any]]]:
+    """返回 (精确实耗合计, 精确预留合计, 订单行, 逐单读数汇总)。
+
+    合计全程为精确有理数，不做任何舍入；舍入只发生在输出层 :func:`r6`。
+    """
+    rows = conn.execute(_ORDERS_SQL, (exhibit_id,)).fetchall()
+    readings = _reading_totals(conn, exhibit_id)
+    actual = ZERO
+    reserved = ZERO
     for row in rows:
-        a, r = _order_amounts(row)
+        a, r = _order_amounts(row, readings.get(row["id"]))
         actual += a
         reserved += r
-    return r6(actual), r6(reserved), rows
+    return actual, reserved, rows, readings
 
 
 def _readings_map(conn: sqlite3.Connection, exhibit_id: int) -> dict[int, list[dict[str, Any]]]:
@@ -170,13 +257,14 @@ def _readings_map(conn: sqlite3.Connection, exhibit_id: int) -> dict[int, list[d
 
 def _serialize_order(
     row: sqlite3.Row | dict[str, Any],
+    reading_slot: list[Any] | None = None,
     readings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     d = dict(row)
-    actual, reserved = _order_amounts(row)
+    actual, reserved = _order_amounts(row, reading_slot)
     minutes = int(d["minutes"])
-    reported_count = int(d.get("reported_count") or 0)
-    planned_total = float(d["planned_lux"]) * minutes
+    reported_count = int(reading_slot[1]) if reading_slot else 0
+    planned_total = exact(d["planned_lux"]) * minutes
     out: dict[str, Any] = {
         "id": d["id"],
         "order_no": d["order_no"],
@@ -204,16 +292,19 @@ def _serialize_order(
 
 
 def get_ledger(exhibit_id: int) -> dict[str, Any]:
-    """查询展品的实耗、预留与全部单子状态。"""
+    """查询展品的实耗、预留与全部单子状态；over_limit 按精确合计判定。"""
     db.init_db()
     with db.read_connection() as conn:
         exhibit = _get_exhibit_row(conn, exhibit_id)
-        actual, reserved, rows = _totals(conn, exhibit_id)
+        actual, reserved, rows, reading_totals = _totals(conn, exhibit_id)
         readings_map = _readings_map(conn, exhibit_id)
-        orders = [_serialize_order(row, readings_map.get(row["id"], [])) for row in rows]
+        orders = [
+            _serialize_order(row, reading_totals.get(row["id"]), readings_map.get(row["id"], []))
+            for row in rows
+        ]
 
-    limit = float(exhibit["lux_minute_limit"])
-    occupied = r6(actual + reserved)
+    limit = exact(exhibit["lux_minute_limit"])
+    occupied = actual + reserved
     return {
         "exhibit": {
             "id": exhibit["id"],
@@ -223,11 +314,11 @@ def get_ledger(exhibit_id: int) -> dict[str, Any]:
             "lux_minute_limit": r6(limit),
             "created_at": exhibit["created_at"],
         },
-        "actual_consumption_lux_min": actual,
-        "reserved_lux_min": reserved,
-        "total_occupied_lux_min": occupied,
+        "actual_consumption_lux_min": r6(actual),
+        "reserved_lux_min": r6(reserved),
+        "total_occupied_lux_min": r6(occupied),
         "remaining_quota_lux_min": r6(limit - occupied),
-        "over_limit": occupied > limit + config.EPS,
+        "over_limit": occupied > limit,
         "order_count": len(orders),
         "orders": orders,
     }
@@ -236,8 +327,7 @@ def get_ledger(exhibit_id: int) -> dict[str, Any]:
 def get_order(order_id: int) -> dict[str, Any]:
     db.init_db()
     with db.read_connection() as conn:
-        row = conn.execute(_AGGREGATE_SQL.replace("WHERE o.exhibit_id = ?", "WHERE o.id = ?"),
-                           (order_id,)).fetchone()
+        row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
         if row is None:
             raise LedgerError("ORDER_NOT_FOUND", f"亮灯单 {order_id} 不存在", status_code=404)
         reading_rows = conn.execute(
@@ -245,12 +335,15 @@ def get_order(order_id: int) -> dict[str, Any]:
             "FROM minute_readings WHERE order_id=? ORDER BY minute_seq",
             (order_id,),
         ).fetchall()
+        slot = [ZERO, 0]
         readings = []
         for rr in reading_rows:
+            slot[0] += exact(rr["max_lux"])
+            slot[1] += 1
             item = dict(rr)
             item["max_lux"] = r6(item["max_lux"])
             readings.append(item)
-        return _serialize_order(row, readings)
+        return _serialize_order(row, slot, readings)
 
 
 # --------------------------------------------------------------------------- #
@@ -273,15 +366,29 @@ def create_order(
     case_code: str | None = None,
     note: str | None = None,
 ) -> dict[str, Any]:
-    """额度足够才签单，并把计划量全额预留。"""
+    """额度足够才签单，并把计划量全额预留。
+
+    核额用精确合计：加上本单预留恰好满额时照常签发；确实超额才拒签，
+    拒签发生在写库之前，不占任何额度。
+    """
     db.init_db()
-    planned_total = float(planned_lux) * int(minutes)
+    planned = _finite_float(
+        planned_lux, "PLANNED_LUX_INVALID", "计划照度必须是有限的非负数"
+    )
+    if planned < 0:
+        raise LedgerError(
+            "PLANNED_LUX_INVALID", "计划照度必须是有限的非负数", status_code=422
+        )
+    minutes = int(minutes)
+    if minutes < 1:
+        raise LedgerError("MINUTES_INVALID", "亮灯分钟数必须是正整数", status_code=422)
+    planned_total = exact(planned) * minutes
     with db.immediate_transaction() as conn:
         exhibit = _get_exhibit_row(conn, exhibit_id)
-        limit = float(exhibit["lux_minute_limit"])
-        actual, reserved, _ = _totals(conn, exhibit_id)
+        limit = exact(exhibit["lux_minute_limit"])
+        actual, reserved, _, _ = _totals(conn, exhibit_id)
         occupied = actual + reserved
-        if occupied + planned_total > limit + config.EPS:
+        if occupied + planned_total > limit:
             raise LedgerError(
                 "QUOTA_EXCEEDED",
                 "累计光照额度不足，无法签单",
@@ -292,7 +399,7 @@ def create_order(
                     "actual_consumption_lux_min": r6(actual),
                     "reserved_lux_min": r6(reserved),
                     "occupied_lux_min": r6(occupied),
-                    "requested_planned_lux": r6(planned_lux),
+                    "requested_planned_lux": r6(planned),
                     "requested_minutes": minutes,
                     "requested_lux_min": r6(planned_total),
                     "available_quota_lux_min": r6(limit - occupied),
@@ -308,13 +415,13 @@ def create_order(
                                      planned_lux, minutes, status, signed_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, 'signed', ?)""",
                 (order_no, voucher, exhibit_id, case_code, note,
-                 float(planned_lux), int(minutes), ts),
+                 planned, minutes, ts),
             )
         except sqlite3.IntegrityError as exc:  # 凭证/单号极小概率碰撞
             raise LedgerError("ORDER_CREATE_CONFLICT", "签单冲突，请重试", status_code=409) from exc
         order_id = cur.lastrowid
         row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-        return _serialize_order(row, [])
+        return _serialize_order(row)
 
 
 # --------------------------------------------------------------------------- #
@@ -373,7 +480,7 @@ def light_order(
                 details={"current_status": fresh["status"] if fresh else None},
             )
         row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-        return _serialize_order(row, [])
+        return _serialize_order(row)
 
 
 # --------------------------------------------------------------------------- #
@@ -411,9 +518,17 @@ def submit_report(order_id: int, readings: Iterable[Reading]) -> dict[str, Any]:
                 details={"order_id": order_id, "minutes": minutes,
                          "invalid_minute_seq": bad_minutes},
             )
-        bad_lux = [lux for _, lux in items if lux is None or float(lux) < 0]
+        bad_lux: list[Any] = []
+        for _, lux in items:
+            try:
+                lux_value = float(lux)
+            except (TypeError, ValueError):
+                bad_lux.append(lux)
+                continue
+            if not math.isfinite(lux_value) or lux_value < 0:
+                bad_lux.append(lux)
         if bad_lux:
-            raise LedgerError("LUX_INVALID", "照度必须是非负数", status_code=422)
+            raise LedgerError("LUX_INVALID", "照度必须是有限的非负数", status_code=422)
 
         ts = now_iso()
         batch_cur = conn.execute(
@@ -453,24 +568,24 @@ def submit_report(order_id: int, readings: Iterable[Reading]) -> dict[str, Any]:
 
         exhibit_id = int(row["exhibit_id"])
         exhibit = _get_exhibit_row(conn, exhibit_id)
-        limit = float(exhibit["lux_minute_limit"])
+        limit = exact(exhibit["lux_minute_limit"])
 
-        # 补报与撤单一起生效：在本事务内循环撤销最近签发的未开灯单
+        # 实测入账后按精确合计判定：确实超额才撤单。
+        # 撤单只释放 signed 单的预留，用精确余额逐笔扣减，无需重复全量汇总。
+        actual, reserved, _, _ = _totals(conn, exhibit_id)
+        occupied = actual + reserved
+
         revoked: list[dict[str, Any]] = []
-        while True:
-            actual, reserved, _ = _totals(conn, exhibit_id)
-            occupied = actual + reserved
-            if occupied <= limit + config.EPS:
-                break
+        while occupied > limit:
             victim = conn.execute(
                 "SELECT * FROM orders WHERE exhibit_id=? AND status='signed' "
                 "ORDER BY id DESC LIMIT 1",
                 (exhibit_id,),
             ).fetchone()
             if victim is None:
-                break  # 无单可撤：已发生的实耗保留，允许账面超额
+                break  # 无单可撤：已发生的实耗保留，账面如实超额
 
-            freed = float(victim["planned_lux"]) * int(victim["minutes"])
+            freed = exact(victim["planned_lux"]) * int(victim["minutes"])
             reason = (
                 f"补报批次 #{batch_id} 入账后总占用 {r6(occupied)} lux·min "
                 f"超过上限 {r6(limit)} lux·min，按最近签发未开灯单优先撤销"
@@ -488,6 +603,8 @@ def submit_report(order_id: int, readings: Iterable[Reading]) -> dict[str, Any]:
                     status_code=409,
                     details={"order_id": victim["id"]},
                 )
+            occupied -= freed
+            reserved -= freed
             revoked.append({
                 "id": victim["id"],
                 "order_no": victim["order_no"],
@@ -499,22 +616,23 @@ def submit_report(order_id: int, readings: Iterable[Reading]) -> dict[str, Any]:
                 "revoke_reason": reason,
             })
 
-        actual, reserved, order_rows = _totals(conn, exhibit_id)
-        occupied = r6(actual + reserved)
-
         merged_rows = conn.execute(
             "SELECT minute_seq, max_lux, report_count, updated_at "
             "FROM minute_readings WHERE order_id=? ORDER BY minute_seq",
             (order_id,),
         ).fetchall()
         merged = []
+        slot = [ZERO, 0]
         for mr in merged_rows:
+            slot[0] += exact(mr["max_lux"])
+            slot[1] += 1
             d = dict(mr)
-            d["max_lux"] = r6(d["max_lux"])
+            d["max_lux"] = r6(mr["max_lux"])
             merged.append(d)
 
-        target = next((o for o in order_rows if o["id"] == order_id), None)
-        order_summary = _serialize_order(target, merged) if target is not None else None
+        # 被补报的单是 lit，不会被撤单循环选中，直接重读序列化
+        target = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        order_summary = _serialize_order(target, slot, merged)
 
         return {
             "report_batch_id": batch_id,
@@ -526,10 +644,10 @@ def submit_report(order_id: int, readings: Iterable[Reading]) -> dict[str, Any]:
             "exhibit_totals": {
                 "exhibit_id": exhibit_id,
                 "lux_minute_limit": r6(limit),
-                "actual_consumption_lux_min": actual,
-                "reserved_lux_min": reserved,
-                "total_occupied_lux_min": occupied,
+                "actual_consumption_lux_min": r6(actual),
+                "reserved_lux_min": r6(reserved),
+                "total_occupied_lux_min": r6(occupied),
                 "remaining_quota_lux_min": r6(limit - occupied),
-                "over_limit": occupied > limit + config.EPS,
+                "over_limit": occupied > limit,
             },
         }
